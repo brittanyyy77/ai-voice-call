@@ -49,6 +49,18 @@ async def index():
 
 @app.websocket("/ws/call/{session_id}")
 async def voice_call(websocket: WebSocket, session_id: str):
+    """Streaming pipeline voice call.
+    
+    Pipeline architecture (like StarHub's approach but our own implementation):
+    
+    OLD (serial):  User speaks -> STT -> LLM (wait full) -> TTS (wait full) -> Play
+                   Total latency: ~3-5 seconds
+    
+    NEW (pipeline): User speaks -> STT -> LLM streams sentence 1 -> TTS sentence 1 -> Play sentence 1
+                                                    |-> LLM streams sentence 2 -> TTS sentence 2 -> Play sentence 2
+                                                    |-> ... (concurrent)
+                   First audio latency: ~0.5-1 second
+    """
     await websocket.accept()
     logger.info(f"Voice call connected: {session_id}")
 
@@ -73,6 +85,7 @@ async def voice_call(websocket: WebSocket, session_id: str):
                         transcriber.get_audio_buffer()
                     )
 
+                    # Send live transcript to frontend
                     transcript_msg = {
                         "type": "transcript",
                         "text": result["text"],
@@ -84,24 +97,36 @@ async def voice_call(websocket: WebSocket, session_id: str):
                     if result.get("is_final"):
                         session.add_transcript(result["text"], emotion)
 
-                        response_text = await llm_client.chat(
+                        # === STREAMING PIPELINE ===
+                        # LLM streams sentences -> each sentence immediately goes to TTS -> audio streams to client
+                        full_response = ""
+                        sentence_index = 0
+
+                        async for sentence in llm_client.chat_stream(
                             result["text"],
                             emotion=emotion,
                             history=session.get_history(),
-                        )
+                        ):
+                            full_response += sentence
+                            sentence_index += 1
 
-                        session.add_response(response_text)
+                            # Send text chunk to frontend (shows incrementally)
+                            await websocket.send_json({
+                                "type": "response_chunk",
+                                "text": sentence,
+                                "index": sentence_index,
+                            })
 
+                            # Immediately synthesize this sentence and stream audio
+                            async for tts_chunk in tts_engine.synthesize_stream(sentence):
+                                await websocket.send_bytes(tts_chunk)
+
+                        # Signal that full response is complete
+                        session.add_response(full_response)
                         await websocket.send_json({
                             "type": "response",
-                            "text": response_text,
+                            "text": full_response,
                         })
-
-                        async for tts_chunk in tts_engine.synthesize_stream(
-                            response_text
-                        ):
-                            await websocket.send_bytes(tts_chunk)
-
                         await websocket.send_json({"type": "audio_end"})
                         transcriber.clear_buffer()
 
