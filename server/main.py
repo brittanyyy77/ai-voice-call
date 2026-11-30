@@ -49,11 +49,14 @@ async def index():
 
 @app.websocket("/ws/call/{session_id}")
 async def voice_call(websocket: WebSocket, session_id: str):
-    """Streaming pipeline voice call with audio config handshake.
+    """Streaming pipeline voice call with echo prevention.
     
-    On connect, server sends audio_config so frontend knows the correct
-    sample rate for PCM playback. This prevents the crackling/static noise
-    caused by sample rate mismatch (e.g. playing 24kHz PCM at 48kHz).
+    Echo problem: TTS audio plays through speaker -> mic picks it up ->
+    ASR transcribes AI's own words -> LLM responds to itself -> infinite loop.
+    
+    Fix: Send mute_mic/unmute_mic signals to frontend during TTS playback.
+    Frontend must stop sending audio chunks while muted.
+    Server also discards any audio received during TTS playback as a safety net.
     """
     await websocket.accept()
     logger.info(f"Voice call connected: {session_id}")
@@ -63,10 +66,11 @@ async def voice_call(websocket: WebSocket, session_id: str):
     emotion_analyzer = session.emotion_analyzer
     tts_engine = session.tts_engine
     llm_client = session.llm_client
+    is_speaking = False  # True while TTS is playing, ignore mic input
 
     session.websocket = websocket
 
-    # Send audio config so frontend can set correct playback sample rate
+    # Send audio config
     try:
         await websocket.send_json({
             "type": "audio_config",
@@ -80,6 +84,10 @@ async def voice_call(websocket: WebSocket, session_id: str):
             data = await websocket.receive()
 
             if "bytes" in data:
+                # ECHO PREVENTION: discard mic input while AI is speaking
+                if is_speaking:
+                    continue
+
                 audio_chunk = data["bytes"]
                 result = await transcriber.process_chunk(audio_chunk)
 
@@ -99,7 +107,11 @@ async def voice_call(websocket: WebSocket, session_id: str):
                     if result.get("is_final"):
                         session.add_transcript(result["text"], emotion)
 
-                        # Streaming pipeline
+                        # === START SPEAKING: mute mic ===
+                        is_speaking = True
+                        transcriber.clear_buffer()  # discard any buffered audio
+                        await websocket.send_json({"type": "mute_mic"})
+
                         full_response = ""
                         sentence_index = 0
 
@@ -117,13 +129,11 @@ async def voice_call(websocket: WebSocket, session_id: str):
                                 "index": sentence_index,
                             })
 
-                            # Signal TTS start for this chunk
                             await websocket.send_json({"type": "tts_start"})
 
                             async for tts_chunk in tts_engine.synthesize_stream(sentence):
                                 await websocket.send_bytes(tts_chunk)
 
-                            # Signal TTS end for this chunk
                             await websocket.send_json({"type": "tts_chunk_end"})
 
                         session.add_response(full_response)
@@ -132,7 +142,11 @@ async def voice_call(websocket: WebSocket, session_id: str):
                             "text": full_response,
                         })
                         await websocket.send_json({"type": "audio_end"})
-                        transcriber.clear_buffer()
+
+                        # === DONE SPEAKING: unmute mic ===
+                        is_speaking = False
+                        transcriber.clear_buffer()  # clear any leaked audio
+                        await websocket.send_json({"type": "unmute_mic"})
 
             elif "text" in data:
                 msg = json.loads(data["text"])
