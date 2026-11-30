@@ -3,34 +3,55 @@ import io
 import logging
 import numpy as np
 import os
+import re
 import httpx
 
 logger = logging.getLogger(__name__)
 
 
 class Transcriber:
-    """Speech-to-text with configurable silence detection.
+    """Speech-to-text with configurable silence detection and garbage filtering.
     
     Key tuning params (via env or defaults):
     - SILENCE_DURATION: seconds of silence before triggering transcription (default 1.5)
     - SILENCE_THRESHOLD: RMS level below which counts as silence (default 0.01)
     - MIN_AUDIO_LENGTH: minimum seconds of audio before attempting transcription (default 1.0)
     - MAX_AUDIO_LENGTH: force transcription after this many seconds (default 8.0)
+    - MIN_TEXT_LENGTH: minimum characters for valid transcription (default 2)
     """
+
+    # Common garbage patterns from Whisper hallucinations
+    GARBAGE_PATTERNS = [
+        r'^\s*$',                    # empty
+        r'^[.。，,!！?？\s]+$',      # only punctuation
+        r'^(嗯|啊|哦|呃|额)+$',      # only filler words
+        r'謝謝大家',                  # whisper hallucination
+        r'请不吝点赞',               # whisper hallucination
+        r'订阅',                     # whisper hallucination
+        r'感谢收看',                  # whisper hallucination
+        r'字幕',                     # whisper hallucination
+        r'Music',                    # whisper hallucination
+        r'^\[.*\]$',                 # [music] [applause] etc
+        r'^\(.*\)$',                 # (music) etc
+        r'thank you for watching',   # whisper hallucination
+        r'subscribe',                # whisper hallucination
+        r'please like',              # whisper hallucination
+    ]
 
     def __init__(self):
         self.mode = os.getenv("STT_MODE", "cloud")
         self.language = os.getenv("LANGUAGE", "zh")
         self.audio_buffer = bytearray()
         self.sample_rate = 16000
-        # Tunable params - these were too aggressive before (0.8s silence, 0.5s min)
         self.silence_threshold = float(os.getenv("SILENCE_THRESHOLD", "0.01"))
-        self.silence_duration = float(os.getenv("SILENCE_DURATION", "1.5"))  # was 0.8, too fast
+        self.silence_duration = float(os.getenv("SILENCE_DURATION", "1.5"))
         self.last_speech_time = 0
         self.chunk_count = 0
-        self.min_audio_length = float(os.getenv("MIN_AUDIO_LENGTH", "1.0"))  # was 0.5, too short
-        self.max_audio_length = float(os.getenv("MAX_AUDIO_LENGTH", "8.0"))  # force transcribe
-        self.last_transcribed_text = ""  # dedup: don't send same text twice
+        self.min_audio_length = float(os.getenv("MIN_AUDIO_LENGTH", "1.0"))
+        self.max_audio_length = float(os.getenv("MAX_AUDIO_LENGTH", "8.0"))
+        self.min_text_length = int(os.getenv("MIN_TEXT_LENGTH", "2"))
+        self.last_transcribed_text = ""
+        self._garbage_re = [re.compile(p, re.IGNORECASE) for p in self.GARBAGE_PATTERNS]
 
         if self.mode == "local":
             self._init_local()
@@ -63,7 +84,7 @@ class Transcriber:
         if not self.stt_model:
             self.stt_model = cfg["default_model"]
         logger.info(f"Using cloud STT: {self.stt_provider} ({self.stt_model})")
-        logger.info(f"Silence detection: {self.silence_duration}s silence, {self.min_audio_length}s min, {self.max_audio_length}s max")
+        logger.info(f"Silence: {self.silence_duration}s, min audio: {self.min_audio_length}s, min text: {self.min_text_length} chars")
 
     def _has_gpu(self):
         try:
@@ -72,6 +93,26 @@ class Transcriber:
         except ImportError:
             return False
 
+    def _is_garbage(self, text: str) -> bool:
+        """Check if transcription is garbage/hallucination."""
+        if not text:
+            return True
+        t = text.strip()
+        # Too short
+        if len(t) < self.min_text_length:
+            logger.debug(f"Filtered (too short): '{t}'")
+            return True
+        # Match garbage patterns
+        for pattern in self._garbage_re:
+            if pattern.search(t):
+                logger.debug(f"Filtered (garbage pattern): '{t}'")
+                return True
+        # All same character repeated (like "啊啊啊啊")
+        if len(set(t.replace(' ', ''))) <= 1:
+            logger.debug(f"Filtered (repeated char): '{t}'")
+            return True
+        return False
+
     async def process_chunk(self, audio_bytes: bytes) -> dict | None:
         self.audio_buffer.extend(audio_bytes)
         self.chunk_count += 1
@@ -79,7 +120,6 @@ class Transcriber:
         duration = len(audio_data) / self.sample_rate
         if duration < self.min_audio_length:
             return None
-        # Check recent audio for silence
         window = min(int(self.sample_rate * 0.3), len(audio_data))
         recent_samples = audio_data[-window:]
         rms = np.sqrt(np.mean(recent_samples**2))
@@ -87,20 +127,21 @@ class Transcriber:
             self.last_speech_time += 0.3
         else:
             self.last_speech_time = 0
-        # Trigger transcription on silence OR max duration
         should_transcribe = (
             (self.last_speech_time >= self.silence_duration and duration >= self.min_audio_length)
             or duration >= self.max_audio_length
         )
         if should_transcribe:
             text = await self._transcribe(audio_data)
-            if text and text != self.last_transcribed_text:  # dedup
+            # Filter garbage and deduplicate
+            if text and not self._is_garbage(text) and text != self.last_transcribed_text:
                 is_final = self.last_speech_time >= self.silence_duration
                 self.last_transcribed_text = text
                 return {"text": text, "is_final": is_final}
-            elif text == self.last_transcribed_text:
-                logger.debug(f"Dedup: skipping repeated transcription '{text[:30]}...'")
-                self.clear_buffer()  # clear to avoid re-triggering
+            else:
+                if text == self.last_transcribed_text:
+                    logger.debug(f"Dedup: '{text[:30]}...'")
+                self.clear_buffer()
         return None
 
     async def _transcribe(self, audio_data: np.ndarray) -> str:
