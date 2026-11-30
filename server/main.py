@@ -49,17 +49,11 @@ async def index():
 
 @app.websocket("/ws/call/{session_id}")
 async def voice_call(websocket: WebSocket, session_id: str):
-    """Streaming pipeline voice call.
+    """Streaming pipeline voice call with audio config handshake.
     
-    Pipeline architecture (like StarHub's approach but our own implementation):
-    
-    OLD (serial):  User speaks -> STT -> LLM (wait full) -> TTS (wait full) -> Play
-                   Total latency: ~3-5 seconds
-    
-    NEW (pipeline): User speaks -> STT -> LLM streams sentence 1 -> TTS sentence 1 -> Play sentence 1
-                                                    |-> LLM streams sentence 2 -> TTS sentence 2 -> Play sentence 2
-                                                    |-> ... (concurrent)
-                   First audio latency: ~0.5-1 second
+    On connect, server sends audio_config so frontend knows the correct
+    sample rate for PCM playback. This prevents the crackling/static noise
+    caused by sample rate mismatch (e.g. playing 24kHz PCM at 48kHz).
     """
     await websocket.accept()
     logger.info(f"Voice call connected: {session_id}")
@@ -71,6 +65,15 @@ async def voice_call(websocket: WebSocket, session_id: str):
     llm_client = session.llm_client
 
     session.websocket = websocket
+
+    # Send audio config so frontend can set correct playback sample rate
+    try:
+        await websocket.send_json({
+            "type": "audio_config",
+            **tts_engine.get_audio_config(),
+        })
+    except Exception as e:
+        logger.error(f"Failed to send audio config: {e}")
 
     try:
         while True:
@@ -85,7 +88,6 @@ async def voice_call(websocket: WebSocket, session_id: str):
                         transcriber.get_audio_buffer()
                     )
 
-                    # Send live transcript to frontend
                     transcript_msg = {
                         "type": "transcript",
                         "text": result["text"],
@@ -97,8 +99,7 @@ async def voice_call(websocket: WebSocket, session_id: str):
                     if result.get("is_final"):
                         session.add_transcript(result["text"], emotion)
 
-                        # === STREAMING PIPELINE ===
-                        # LLM streams sentences -> each sentence immediately goes to TTS -> audio streams to client
+                        # Streaming pipeline
                         full_response = ""
                         sentence_index = 0
 
@@ -110,18 +111,21 @@ async def voice_call(websocket: WebSocket, session_id: str):
                             full_response += sentence
                             sentence_index += 1
 
-                            # Send text chunk to frontend (shows incrementally)
                             await websocket.send_json({
                                 "type": "response_chunk",
                                 "text": sentence,
                                 "index": sentence_index,
                             })
 
-                            # Immediately synthesize this sentence and stream audio
+                            # Signal TTS start for this chunk
+                            await websocket.send_json({"type": "tts_start"})
+
                             async for tts_chunk in tts_engine.synthesize_stream(sentence):
                                 await websocket.send_bytes(tts_chunk)
 
-                        # Signal that full response is complete
+                            # Signal TTS end for this chunk
+                            await websocket.send_json({"type": "tts_chunk_end"})
+
                         session.add_response(full_response)
                         await websocket.send_json({
                             "type": "response",

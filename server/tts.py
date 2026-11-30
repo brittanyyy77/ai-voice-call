@@ -5,10 +5,17 @@ from typing import AsyncIterator
 
 logger = logging.getLogger(__name__)
 
+# TTS sample rates by provider
+TTS_SAMPLE_RATES = {
+    "elevenlabs": 24000,
+    "minimax": 24000,
+}
+
 
 class TTSEngine:
     def __init__(self):
         self.provider = os.getenv("TTS_PROVIDER", "elevenlabs")
+        self.sample_rate = TTS_SAMPLE_RATES.get(self.provider, 24000)
 
         if self.provider == "elevenlabs":
             self.api_key = os.getenv("ELEVENLABS_API_KEY", "")
@@ -24,7 +31,15 @@ class TTSEngine:
         else:
             raise ValueError(f"Unknown TTS provider: {self.provider}")
 
-        logger.info(f"TTS provider: {self.provider}")
+        logger.info(f"TTS provider: {self.provider}, sample_rate: {self.sample_rate}Hz")
+
+    def get_audio_config(self) -> dict:
+        """Return audio config for frontend playback."""
+        return {
+            "sample_rate": self.sample_rate,
+            "channels": 1,
+            "format": "pcm_s16le",
+        }
 
     async def synthesize_stream(self, text: str) -> AsyncIterator[bytes]:
         if self.provider == "elevenlabs":
