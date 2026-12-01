@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 session_manager = SessionManager()
 
+INTERRUPT_RMS_THRESHOLD = float(os.getenv("INTERRUPT_RMS_THRESHOLD", "0.02"))
+INTERRUPT_CONSECUTIVE = int(os.getenv("INTERRUPT_CONSECUTIVE", "3"))
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -49,14 +52,17 @@ async def index():
 
 @app.websocket("/ws/call/{session_id}")
 async def voice_call(websocket: WebSocket, session_id: str):
-    """Streaming pipeline voice call with echo prevention.
+    """Streaming pipeline voice call with interrupt support.
     
-    Echo problem: TTS audio plays through speaker -> mic picks it up ->
-    ASR transcribes AI's own words -> LLM responds to itself -> infinite loop.
+    Key improvement: user can interrupt AI while it's speaking.
     
-    Fix: Send mute_mic/unmute_mic signals to frontend during TTS playback.
-    Frontend must stop sending audio chunks while muted.
-    Server also discards any audio received during TTS playback as a safety net.
+    Previous behavior: AI speaking = mic fully muted, user must wait.
+    New behavior: AI speaking = mic still listening at low level.
+    If user speaks (RMS above threshold for N consecutive chunks),
+    AI stops talking immediately and switches to listening mode.
+    
+    This is what Kian (砚川) identified as missing: "她开口的时候
+    拦不掉AI的嘴，只能等它说完。"
     """
     await websocket.accept()
     logger.info(f"Voice call connected: {session_id}")
@@ -66,11 +72,13 @@ async def voice_call(websocket: WebSocket, session_id: str):
     emotion_analyzer = session.emotion_analyzer
     tts_engine = session.tts_engine
     llm_client = session.llm_client
-    is_speaking = False  # True while TTS is playing, ignore mic input
+    
+    is_speaking = False
+    interrupted = False  # signal to stop current TTS/LLM generation
+    interrupt_counter = 0  # consecutive loud audio chunks during AI speech
 
     session.websocket = websocket
 
-    # Send audio config
     try:
         await websocket.send_json({
             "type": "audio_config",
@@ -79,16 +87,44 @@ async def voice_call(websocket: WebSocket, session_id: str):
     except Exception as e:
         logger.error(f"Failed to send audio config: {e}")
 
+    def check_interrupt(audio_bytes: bytes) -> bool:
+        """Check if user is trying to speak during AI output."""
+        nonlocal interrupt_counter
+        import numpy as np
+        try:
+            audio_data = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+            audio_data /= 32768.0
+            rms = float(np.sqrt(np.mean(audio_data**2)))
+            if rms > INTERRUPT_RMS_THRESHOLD:
+                interrupt_counter += 1
+                if interrupt_counter >= INTERRUPT_CONSECUTIVE:
+                    logger.info(f"User interrupt detected! RMS={rms:.4f}, count={interrupt_counter}")
+                    return True
+            else:
+                interrupt_counter = 0
+            return False
+        except Exception:
+            return False
+
     try:
         while True:
             data = await websocket.receive()
 
             if "bytes" in data:
-                # ECHO PREVENTION: discard mic input while AI is speaking
-                if is_speaking:
-                    continue
-
                 audio_chunk = data["bytes"]
+                
+                if is_speaking:
+                    # During AI speech: check for user interrupt
+                    if check_interrupt(audio_chunk):
+                        interrupted = True
+                        is_speaking = False
+                        interrupt_counter = 0
+                        transcriber.clear_buffer()
+                        logger.info("Interrupt: stopping AI speech, switching to listen mode")
+                        await websocket.send_json({"type": "interrupt"})
+                        await websocket.send_json({"type": "unmute_mic"})
+                    continue  # don't process audio for transcription while AI talks
+
                 result = await transcriber.process_chunk(audio_chunk)
 
                 if result and result.get("text"):
@@ -107,9 +143,11 @@ async def voice_call(websocket: WebSocket, session_id: str):
                     if result.get("is_final"):
                         session.add_transcript(result["text"], emotion)
 
-                        # === START SPEAKING: mute mic ===
+                        # Start speaking
                         is_speaking = True
-                        transcriber.clear_buffer()  # discard any buffered audio
+                        interrupted = False
+                        interrupt_counter = 0
+                        transcriber.clear_buffer()
                         await websocket.send_json({"type": "mute_mic"})
 
                         full_response = ""
@@ -120,6 +158,10 @@ async def voice_call(websocket: WebSocket, session_id: str):
                             emotion=emotion,
                             history=session.get_history(),
                         ):
+                            if interrupted:
+                                logger.info(f"LLM generation interrupted at sentence {sentence_index}")
+                                break
+                            
                             full_response += sentence
                             sentence_index += 1
 
@@ -132,21 +174,31 @@ async def voice_call(websocket: WebSocket, session_id: str):
                             await websocket.send_json({"type": "tts_start"})
 
                             async for tts_chunk in tts_engine.synthesize_stream(sentence):
+                                if interrupted:
+                                    logger.info("TTS interrupted mid-stream")
+                                    break
                                 await websocket.send_bytes(tts_chunk)
 
                             await websocket.send_json({"type": "tts_chunk_end"})
+                            
+                            if interrupted:
+                                break
 
-                        session.add_response(full_response)
+                        if full_response:
+                            session.add_response(full_response)
+                        
                         await websocket.send_json({
                             "type": "response",
                             "text": full_response,
+                            "was_interrupted": interrupted,
                         })
                         await websocket.send_json({"type": "audio_end"})
 
-                        # === DONE SPEAKING: unmute mic ===
-                        is_speaking = False
-                        transcriber.clear_buffer()  # clear any leaked audio
-                        await websocket.send_json({"type": "unmute_mic"})
+                        if not interrupted:
+                            is_speaking = False
+                            transcriber.clear_buffer()
+                            await websocket.send_json({"type": "unmute_mic"})
+                        # If interrupted, unmute was already sent in the interrupt handler above
 
             elif "text" in data:
                 msg = json.loads(data["text"])
@@ -154,6 +206,16 @@ async def voice_call(websocket: WebSocket, session_id: str):
                     break
                 elif msg.get("type") == "ping":
                     await websocket.send_json({"type": "pong"})
+                elif msg.get("type") == "user_interrupt":
+                    # Frontend can also signal interrupt explicitly
+                    if is_speaking:
+                        interrupted = True
+                        is_speaking = False
+                        interrupt_counter = 0
+                        transcriber.clear_buffer()
+                        logger.info("Frontend-triggered interrupt")
+                        await websocket.send_json({"type": "interrupt"})
+                        await websocket.send_json({"type": "unmute_mic"})
 
     except WebSocketDisconnect:
         logger.info(f"Voice call disconnected: {session_id}")
