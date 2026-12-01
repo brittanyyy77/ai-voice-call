@@ -5,17 +5,36 @@ from typing import AsyncIterator
 
 logger = logging.getLogger(__name__)
 
-# TTS sample rates by provider
 TTS_SAMPLE_RATES = {
     "elevenlabs": 24000,
     "minimax": 24000,
 }
 
+# Emotion -> voice settings mapping
+# Adjusts TTS parameters based on detected emotion for more natural speech
+EMOTION_VOICE_MAP = {
+    "happy": {"stability": 0.4, "similarity_boost": 0.8, "speed": 1.05},
+    "sad": {"stability": 0.7, "similarity_boost": 0.6, "speed": 0.9},
+    "angry": {"stability": 0.3, "similarity_boost": 0.7, "speed": 1.1},
+    "tender": {"stability": 0.6, "similarity_boost": 0.8, "speed": 0.95},
+    "tired": {"stability": 0.7, "similarity_boost": 0.5, "speed": 0.85},
+    "anxious": {"stability": 0.5, "similarity_boost": 0.6, "speed": 1.05},
+    "neutral": {"stability": 0.5, "similarity_boost": 0.75, "speed": 1.0},
+}
+
 
 class TTSEngine:
+    """Multi-provider streaming TTS with emotion-aware voice settings.
+    
+    Emotion inheritance: when the user sounds sad, AI responds with softer/slower voice.
+    When user sounds happy, AI responds with brighter/faster voice.
+    Inspired by pai-voice's emotion tag inheritance approach.
+    """
+
     def __init__(self):
         self.provider = os.getenv("TTS_PROVIDER", "elevenlabs")
         self.sample_rate = TTS_SAMPLE_RATES.get(self.provider, 24000)
+        self.current_emotion = "neutral"
 
         if self.provider == "elevenlabs":
             self.api_key = os.getenv("ELEVENLABS_API_KEY", "")
@@ -31,10 +50,18 @@ class TTSEngine:
         else:
             raise ValueError(f"Unknown TTS provider: {self.provider}")
 
-        logger.info(f"TTS provider: {self.provider}, sample_rate: {self.sample_rate}Hz")
+        logger.info(f"TTS provider: {self.provider}, sample_rate: {self.sample_rate}Hz, emotion-aware: enabled")
+
+    def set_emotion(self, emotion: str):
+        """Set current emotion to adjust voice settings for next synthesis."""
+        if emotion in EMOTION_VOICE_MAP:
+            self.current_emotion = emotion
+
+    def _get_voice_settings(self) -> dict:
+        """Get emotion-adjusted voice settings."""
+        return EMOTION_VOICE_MAP.get(self.current_emotion, EMOTION_VOICE_MAP["neutral"])
 
     def get_audio_config(self) -> dict:
-        """Return audio config for frontend playback."""
         return {
             "sample_rate": self.sample_rate,
             "channels": 1,
@@ -50,9 +77,18 @@ class TTSEngine:
                 yield chunk
 
     async def _elevenlabs_stream(self, text: str) -> AsyncIterator[bytes]:
+        vs = self._get_voice_settings()
         url = f"{self.base_url}/text-to-speech/{self.voice_id}/stream"
         headers = {"xi-api-key": self.api_key, "Content-Type": "application/json"}
-        payload = {"text": text, "model_id": self.model, "output_format": "pcm_24000", "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}}
+        payload = {
+            "text": text,
+            "model_id": self.model,
+            "output_format": "pcm_24000",
+            "voice_settings": {
+                "stability": vs["stability"],
+                "similarity_boost": vs["similarity_boost"],
+            },
+        }
         async with httpx.AsyncClient(timeout=30.0) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 response.raise_for_status()
@@ -60,9 +96,24 @@ class TTSEngine:
                     yield chunk
 
     async def _minimax_stream(self, text: str) -> AsyncIterator[bytes]:
+        vs = self._get_voice_settings()
         url = f"{self.base_url}/t2a_v2"
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        payload = {"model": self.model, "text": text, "stream": True, "voice_setting": {"voice_id": self.voice_id, "speed": 1.0, "vol": 1.0, "pitch": 0}, "audio_setting": {"sample_rate": 24000, "format": "pcm"}}
+        payload = {
+            "model": self.model,
+            "text": text,
+            "stream": True,
+            "voice_setting": {
+                "voice_id": self.voice_id,
+                "speed": vs["speed"],
+                "vol": 1.0,
+                "pitch": 0,
+            },
+            "audio_setting": {
+                "sample_rate": 24000,
+                "format": "pcm",
+            },
+        }
         params = {"GroupId": self.group_id} if self.group_id else {}
         async with httpx.AsyncClient(timeout=30.0) as client:
             async with client.stream("POST", url, headers=headers, json=payload, params=params) as response:
