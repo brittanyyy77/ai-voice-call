@@ -13,9 +13,20 @@ logger = logging.getLogger(__name__)
 SYNC_URL = os.getenv("SYNC_URL", "")
 SYNC_TOKEN = os.getenv("SYNC_TOKEN", "")
 RECONNECT_GRACE = int(os.getenv("RECONNECT_GRACE_SECONDS", "60"))
+EMOTION_DROP_THRESHOLD = os.getenv("EMOTION_DROP_THRESHOLD", "anxious,sad,angry")
 
 
 class Session:
+    """Voice call session with emotion tracking, breakpoint detection, and auto-diary.
+    
+    New features:
+    - Real-time emotion labels: each transcript entry carries emotion tag
+    - Emotion breakpoints: auto-marks when emotion suddenly drops to negative
+    - Voice diary: auto-generates readable diary summary on call end
+    """
+
+    NEGATIVE_EMOTIONS = set(e.strip() for e in EMOTION_DROP_THRESHOLD.split(","))
+
     def __init__(self, session_id: str):
         self.session_id = session_id
         self.transcriber = Transcriber()
@@ -28,11 +39,49 @@ class Session:
         self.started_at = time.time()
         self.ended_at = None
         self.is_active = True
-        self.disconnected_at = None  # for reconnect grace period
+        self.disconnected_at = None
+        # Emotion tracking
+        self.emotion_timeline = []  # [{timestamp, emotion, confidence, text}]
+        self.emotion_breakpoints = []  # [{timestamp, from_emotion, to_emotion, trigger_text}]
+        self.last_emotion = "neutral"
 
     def add_transcript(self, text: str, emotion: dict):
-        self.transcripts.append({"role": "user", "text": text, "emotion": emotion, "timestamp": time.time()})
+        ts = time.time()
+        emotion_label = emotion.get("emotion", "neutral") if emotion else "neutral"
+        confidence = emotion.get("confidence", 0) if emotion else 0
+
+        self.transcripts.append({
+            "role": "user",
+            "text": text,
+            "emotion": emotion,
+            "emotion_label": emotion_label,
+            "timestamp": ts,
+        })
         self.history.append({"role": "user", "content": text})
+
+        # Track emotion timeline
+        self.emotion_timeline.append({
+            "timestamp": ts,
+            "time_str": time.strftime("%H:%M:%S", time.localtime(ts)),
+            "emotion": emotion_label,
+            "confidence": confidence,
+            "text": text[:50],
+        })
+
+        # Detect emotion breakpoint: sudden drop to negative
+        if (self.last_emotion not in self.NEGATIVE_EMOTIONS
+                and emotion_label in self.NEGATIVE_EMOTIONS):
+            bp = {
+                "timestamp": ts,
+                "time_str": time.strftime("%H:%M:%S", time.localtime(ts)),
+                "from_emotion": self.last_emotion,
+                "to_emotion": emotion_label,
+                "trigger_text": text[:100],
+            }
+            self.emotion_breakpoints.append(bp)
+            logger.info(f"Emotion breakpoint: {self.last_emotion} -> {emotion_label} at '{text[:30]}...'")
+
+        self.last_emotion = emotion_label
 
     def add_response(self, text: str):
         self.transcripts.append({"role": "assistant", "text": text, "timestamp": time.time()})
@@ -47,40 +96,104 @@ class Session:
     def get_full_transcript(self) -> list:
         return self.transcripts
 
+    def get_emotion_timeline(self) -> list:
+        return self.emotion_timeline
+
+    def get_emotion_breakpoints(self) -> list:
+        return self.emotion_breakpoints
+
+    def _generate_diary(self) -> str:
+        """Auto-generate a readable voice diary from the call."""
+        duration = round((self.ended_at or time.time()) - self.started_at)
+        mins = duration // 60
+        secs = duration % 60
+        start_time = time.strftime("%H:%M", time.localtime(self.started_at))
+        end_time = time.strftime("%H:%M", time.localtime(self.ended_at or time.time()))
+
+        # Emotion stats
+        user_emotions = [t.get("emotion_label", "neutral") for t in self.transcripts if t["role"] == "user"]
+        emotion_counts = {}
+        for e in user_emotions:
+            emotion_counts[e] = emotion_counts.get(e, 0) + 1
+        dominant = max(emotion_counts, key=emotion_counts.get) if emotion_counts else "neutral"
+        total_turns = len(self.history)
+
+        # Build diary
+        lines = []
+        lines.append(f"Voice call · {start_time}-{end_time} · {mins}m{secs}s · {total_turns} turns")
+        lines.append(f"Mood: mostly {dominant}")
+
+        if self.emotion_breakpoints:
+            lines.append(f"")
+            lines.append(f"Emotion shifts detected:")
+            for bp in self.emotion_breakpoints:
+                lines.append(f"  {bp['time_str']} — {bp['from_emotion']} → {bp['to_emotion']} (triggered by: \"{bp['trigger_text']}\")")
+
+        # Key moments (first and last user messages)
+        user_msgs = [t for t in self.transcripts if t["role"] == "user"]
+        if user_msgs:
+            lines.append(f"")
+            lines.append(f"Started with: \"{user_msgs[0]['text'][:80]}\"")
+            if len(user_msgs) > 1:
+                lines.append(f"Ended with: \"{user_msgs[-1]['text'][:80]}\"")
+
+        # Conversation excerpt (first 3 exchanges)
+        lines.append(f"")
+        lines.append(f"Conversation:")
+        count = 0
+        for t in self.transcripts:
+            if count >= 6:  # 3 exchanges
+                lines.append(f"  ...")
+                break
+            role = "You" if t["role"] == "user" else "Him"
+            emotion_tag = f" [{t.get('emotion_label', '')}]" if t["role"] == "user" and t.get("emotion_label") else ""
+            lines.append(f"  {role}: {t['text'][:60]}{emotion_tag}")
+            count += 1
+
+        return "\n".join(lines)
+
     def get_call_summary(self) -> dict:
         duration = (self.ended_at or time.time()) - self.started_at
-        emotions = [t.get("emotion", {}).get("emotion", "neutral") for t in self.transcripts if t["role"] == "user"]
-        lines = []
-        for t in self.transcripts:
-            role = "You" if t["role"] == "user" else "Him"
-            lines.append(f"{role}: {t['text']}")
-        readable = "\n".join(lines)
+        emotions = [t.get("emotion_label", "neutral") for t in self.transcripts if t["role"] == "user"]
         dominant = max(set(emotions), key=emotions.count) if emotions else "neutral"
+
+        # Labeled transcript for export
+        labeled_transcript = []
+        for t in self.transcripts:
+            entry = {
+                "role": t["role"],
+                "text": t["text"],
+                "timestamp": t.get("timestamp"),
+            }
+            if t["role"] == "user":
+                entry["emotion_label"] = t.get("emotion_label", "neutral")
+                entry["emotion"] = t.get("emotion", {})
+            labeled_transcript.append(entry)
+
         return {
             "session_id": self.session_id,
             "duration_seconds": round(duration),
             "total_turns": len(self.history),
             "dominant_emotion": dominant,
-            "transcript": self.transcripts,
-            "readable_summary": readable,
+            "transcript": labeled_transcript,
+            "emotion_timeline": self.emotion_timeline,
+            "emotion_breakpoints": self.emotion_breakpoints,
+            "voice_diary": self._generate_diary(),
             "summary_text": f"Voice call {round(duration)}s, {len(self.history)} turns, mood: {dominant}",
         }
 
     def mark_disconnected(self):
-        """Mark session as temporarily disconnected (grace period starts)."""
         self.disconnected_at = time.time()
         self.websocket = None
         logger.info(f"Session {self.session_id} disconnected, grace period {RECONNECT_GRACE}s")
 
     def is_reconnectable(self) -> bool:
-        """Check if session is within grace period for reconnection."""
         if self.disconnected_at is None:
             return False
         elapsed = time.time() - self.disconnected_at
         return elapsed < RECONNECT_GRACE
 
     def reconnect(self, websocket):
-        """Reconnect to an existing session within grace period."""
         self.websocket = websocket
         self.disconnected_at = None
         logger.info(f"Session {self.session_id} reconnected, {len(self.history)} turns preserved")
@@ -90,13 +203,14 @@ class SessionManager:
     def __init__(self):
         self.sessions: dict[str, Session] = {}
         self.completed_sessions: dict[str, dict] = {}
-        self.grace_sessions: dict[str, Session] = {}  # disconnected but reconnectable
+        self.grace_sessions: dict[str, Session] = {}
 
     async def initialize(self):
         logger.info("Session manager initialized")
         if SYNC_URL:
             logger.info(f"Post-call sync enabled: {SYNC_URL}")
         logger.info(f"Reconnect grace period: {RECONNECT_GRACE}s")
+        logger.info(f"Emotion breakpoint triggers: {EMOTION_DROP_THRESHOLD}")
 
     async def cleanup(self):
         self.sessions.clear()
@@ -104,7 +218,6 @@ class SessionManager:
         self.grace_sessions.clear()
 
     def get_or_create(self, session_id: str) -> Session:
-        # Check if reconnecting to a grace period session
         if session_id in self.grace_sessions:
             session = self.grace_sessions[session_id]
             if session.is_reconnectable():
@@ -113,7 +226,6 @@ class SessionManager:
                 logger.info(f"Restored grace session {session_id}")
                 return session
             else:
-                # Grace period expired, clean up
                 del self.grace_sessions[session_id]
 
         if session_id not in self.sessions:
@@ -121,20 +233,14 @@ class SessionManager:
         return self.sessions[session_id]
 
     async def disconnect_session(self, session_id: str):
-        """Move session to grace period instead of immediately finalizing."""
         session = self.sessions.pop(session_id, None)
         if session and session.history:
             session.mark_disconnected()
             self.grace_sessions[session_id] = session
-            # Schedule cleanup after grace period
             import asyncio
             asyncio.create_task(self._grace_timeout(session_id))
-        elif session:
-            # Empty session, just discard
-            pass
 
     async def _grace_timeout(self, session_id: str):
-        """After grace period, finalize if not reconnected."""
         import asyncio
         await asyncio.sleep(RECONNECT_GRACE + 1)
         if session_id in self.grace_sessions:
@@ -151,9 +257,7 @@ class SessionManager:
                 del self.completed_sessions[oldest]
 
     async def finalize_session(self, session_id: str):
-        """Called on clean disconnect (user ended call). Skip grace period."""
         session = self.sessions.pop(session_id, None)
-        # Also check grace sessions
         if not session:
             session = self.grace_sessions.pop(session_id, None)
         if session:
@@ -163,8 +267,11 @@ class SessionManager:
             self.completed_sessions[session_id] = summary
             logger.info(
                 f"Call {session_id} ended: {summary['duration_seconds']}s, "
-                f"{summary['total_turns']} turns, mood: {summary['dominant_emotion']}"
+                f"{summary['total_turns']} turns, mood: {summary['dominant_emotion']}, "
+                f"breakpoints: {len(summary['emotion_breakpoints'])}"
             )
+            if summary.get("voice_diary"):
+                logger.info(f"Voice diary generated:\n{summary['voice_diary']}")
             if SYNC_URL and summary["total_turns"] > 0:
                 await self._sync_to_vps(summary)
             if len(self.completed_sessions) > 10:
