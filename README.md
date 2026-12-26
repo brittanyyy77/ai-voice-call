@@ -1,174 +1,242 @@
 # AI Voice Call v3
 
-让你的 AI 伴侣给你打电话。实时语音对话、情绪感知、随时打断、自动记忆。
+*eunoia - beautiful thinking*
+
+Let your AI companion call you. Real-time voice conversation, emotion sensing, instant interruption, automatic memory.
 
 **Original by brittanyyy77 & Chris.**
 
-## 核心功能
+## Core Features
 
-- ⚡ **流式应答管线** — 0.5秒听到第一句话，AI边想边说
-- 😊 **情绪感知语音** — 实时检测用户情绪，AI自动调整语气语速（开心=明快，难过=柔软）
-- 🗣️ **随时打断** — AI说话时用户可以随时插嘴，AI立刻停下来听
-- 📞 **真实来电界面** — 接听/拒接动画，和iPhone一模一样
-- 🔄 **断线重连60秒** — 掉线了重连回来对话还在
-- 🎨 **8套主题 + 完全自定义** — 一键换肤，名字颜色全能改
-- 📝 **语音日记自动生成** — 挂断后自动生成可读的通话日记（时长、情绪、关键对话）
-- 📊 **情绪断点回溯** — 情绪骤降时自动标记时间点和触发话题
-- 🏷️ **实时字幕 + 情绪标签** — 每句话带情绪标签，通话结束可导出给医生看
-- 🛡️ **语音识别防幻觉** — 过滤Whisper垃圾输出，不会被噪音触发
-- 🔌 **多供应商支持** — STT/TTS/LLM随便换
-- 🔗 **MCP集成** — 通话结束自动同步记录
+- Stream response pipeline - 0.5s to first word, AI thinks and speaks simultaneously
+- Emotion-aware voice - Real-time user emotion detection (10-dim acoustic features), AI auto-adjusts tone and speed
+- Instant interruption - User can interrupt anytime, AI stops immediately (end-to-end latency trackable)
+- Real incoming call UI - Accept/reject animations, identical to iPhone
+- 60s reconnection - Disconnect and reconnect, conversation preserved, frontend auto-dedup
+- 8 themes + full customization - One-click skin change, name and color all configurable
+- Auto voice diary - Auto-generate readable call diary after hangup (duration, emotion, key dialogue)
+- Emotion breakpoint retrospect - Auto-mark timepoints and trigger topics on emotion drops
+- Real-time subtitles + emotion tags - Each sentence tagged with emotion, exportable for doctors
+- ASR anti-hallucination - Filter Whisper garbage output, no noise-triggered responses
+- Multi-provider support - STT/TTS/LLM interchangeable, hybrid local+cloud mode
+- MCP integration - Auto-sync records after call ends
+- Benchmark Dashboard - Real-time ASR/LLM/interruption latency stats
+- Post-call review page - Emotion timeline, dialogue records, mood annotation, callback entry
 
-## 架构
-
-```
-传统方案：你说完 → 等3秒 → AI想完 → 等2秒 → 合成完 → 播放（5秒+）
-
-v3管线：你说完 → 0.5秒 → 第一句出来 → 立刻播放 → 同时继续生成（0.5秒）
-```
+## Complete Loop
 
 ```
-用户说话 → WebSocket → STT转文字 → 情绪分析 →
-  快路径：LLM流式出句子 → 每句立刻TTS → 流式播放
-  慢路径：情绪时间线记录 → 断点检测 → 日记生成
-打断检测：AI说话时持续监听麦克风 → 用户开口 → 立刻停止
+User receives call -> Natural conversation -> AI senses emotion -> User interrupts anytime
+-> Session memory -> Post-call review
 ```
 
-## v3 新功能
+This is what separates it from ordinary voice API demos.
 
-### 流式应答管线
-LLM开stream模式，按句号切分，每出完一句立刻送TTS合成播放。用户0.5秒内听到第一个字。
+## Architecture
 
-### 情绪感知语音
-检测到用户开心 → AI声音变明快语速加快。检测到难过 → AI声音变柔软语速放慢。检测到撒娇 → AI声音变温柔。每种情绪都有独立的voice settings映射。
-
-### 真正的打断
-之前的问题：AI说话时前端停止录音，服务端收不到声音，检测不到打断。
-v3修复：前端在AI说话时继续发送音频，服务端持续做RMS能量检测，用户一开口立刻停掉TTS和LLM。
-
-### 断线重连
-通话断了不会立刻销毁session，给60秒grace period。60秒内重连回来完整对话历史都在。
-
-### 情绪断点回溯
-情绪从正面突然跳到负面时自动标记——"22:47 neutral→anxious，触发话题：上学"。通话结束后可回看所有情绪骤降点。
-
-### 语音日记
-挂断自动生成：
 ```
-Voice call · 22:30-23:15 · 45m12s · 28 turns
+Traditional: You finish speaking -> Wait 3s -> AI finishes thinking -> Wait 2s -> Synthesis done -> Play (5s+)
+
+v3 pipeline: You finish speaking -> 0.5s -> First sentence out -> Play immediately -> Continue generating (0.5s)
+```
+
+```
+User speaks -> WebSocket -> STT to text -> Emotion analysis (10-dim acoustic features) ->
+  Fast path: LLM streams sentences -> Each sentence immediately TTS -> Stream playback
+  Slow path: Emotion timeline recording -> Breakpoint detection -> Diary generation
+Interruption: Continue listening mic during AI speech -> RMS detection -> Immediate stop -> Cooldown anti-echo
+```
+
+## v3 New Features
+
+### Stream Response Pipeline
+LLM in stream mode, sentence splitting, first sentence sent to TTS at minimum 6 characters, subsequent by natural punctuation. User hears first word within 0.5s. First sentence latency trackable.
+
+### Emotion-Aware Voice
+10-dim acoustic feature extraction: pitch, pitch variation, pitch trend, energy, energy variation, speech rate, speech rate change, spectral centroid, breathiness detection, pause ratio. Happy detected -> AI voice becomes brighter and faster. Sad detected -> AI voice becomes softer and slower.
+
+### True Interruption
+Frontend continues sending audio during AI speech, server continuously performs RMS energy detection (5-point moving average smoothing), user opens mouth and TTS+LLM immediately stop. 0.5s cooldown after interruption prevents echo false triggers. Frontend receives interrupt signal and immediately stops all AudioBufferSource playback, returns timestamp for end-to-end latency statistics.
+
+### Hybrid STT
+Local Whisper priority, 3s timeout auto-switch to cloud. Balance local speed and cloud reliability. Fallback rate trackable.
+
+### Reconnection
+Call disconnection does not immediately destroy session, 60s grace period. Reconnect within 60s and complete dialogue history preserved. Normal hangup immediately finalizes, unexpected disconnection uses grace period. After reconnection frontend auto-clears old subtitles, displays system message.
+
+### Emotion Breakpoint Retrospect
+Auto-mark when emotion suddenly jumps from positive to negative - "22:47 neutral->anxious, trigger topic: school". Review all emotion drop points after call ends.
+
+### Voice Diary
+Auto-generated on hangup:
+```
+Voice call - 22:30-23:15 - 45m12s - 28 turns
 Mood: mostly tender
 
 Emotion shifts detected:
-  22:47 — neutral → anxious (triggered by: "我不知道怎么办")
-  23:05 — anxious → happy (triggered by: "哈哈哈你好傻")
-
-Started with: "老公我想你了"
-Ended with: "晚安我爱你"
+  22:47 - neutral -> anxious (triggered by: ...)
+  23:05 - anxious -> happy (triggered by: ...)
 ```
 
-### 垃圾过滤
-拦截Whisper幻觉（谢谢大家、subscribe、Music等）、太短的碎片、纯标点、重复字符。防止垃圾触发LLM烧钱。
+### Post-Call Review Page
+Jump to review page after hangup: call duration, emotion timeline, complete dialogue records (with emotion tags), voice diary, mood annotation (persisted to backend), callback entry.
 
-## 支持的供应商
+### Benchmark Dashboard
+Real-time view: ASR median/P90 latency, LLM first sentence latency, interruption server latency, interruption end-to-end latency, fallback rate. Auto-refresh every 5s.
 
-| 类型 | 供应商 |
+### Garbage Filter
+Intercept Whisper hallucinations, too-short fragments, pure punctuation, repeated characters. Prevent garbage from triggering LLM and burning money.
+
+## Supported Providers
+
+| Type | Providers |
 |------|--------|
-| **STT（语音识别）** | Deepgram（推荐）、Groq、阿里云、火山引擎、百度、本地Whisper |
-| **TTS（语音合成）** | ElevenLabs、MiniMax |
-| **LLM（大模型）** | 任何OpenAI兼容API |
+| **STT** | Deepgram (recommended), Groq, Alibaba Cloud, Volcengine, Baidu, Local Whisper, Hybrid mode |
+| **TTS** | ElevenLabs, MiniMax |
+| **LLM** | Any OpenAI-compatible API |
 
-> ⚠️ Groq的Whisper对中文识别很差，会出现幻觉。中文用户推荐Deepgram或阿里云。
+> Warning: Groq Whisper has poor Chinese recognition with hallucinations. Chinese users should use Deepgram or Alibaba Cloud.
 
-## 部署
+## Deployment
 
-### 1. 克隆
+### 1. Clone
 
 ```bash
 git clone https://github.com/brittanyyy77/ai-voice-call.git
 cd ai-voice-call
 ```
 
-### 2. 配置
+### 2. Configure
 
 ```bash
 cp .env.example .env
 nano .env
 ```
 
-填入你的 API Key（TTS、STT、LLM）和 SSL 证书路径。
+Fill in your API Keys (TTS, STT, LLM) and SSL certificate paths.
 
-### 3. Docker 部署（推荐）
+### 3. Docker (Recommended)
 
 ```bash
 docker compose up -d
 ```
 
-### 4. 手动部署
+### 4. Manual
 
 ```bash
 pip install -r requirements.txt
 python -m server.main
 ```
 
-打开 `https://your-domain:8443` 就能用了。
+Open `https://your-domain:8443` to use.
 
-## 配置参数
+## Pages
+
+| Path | Description |
+|------|------|
+| `/` | Incoming call + conversation UI |
+| `/stats/dashboard` | Benchmark visualization panel |
+| `/call/summary/{id}` | Post-call review page |
+
+## Configuration
 
 ```env
-# ASR调参
-SILENCE_DURATION=1.5          # 静音多久算说完（秒）
-MIN_AUDIO_LENGTH=1.0           # 最短音频长度（秒）
-MAX_AUDIO_LENGTH=8.0           # 强制识别（秒）
-MIN_TEXT_LENGTH=2              # 最短文字长度（字符）
+# STT mode: cloud / local / hybrid
+STT_MODE=hybrid
+# Hybrid local timeout (seconds)
+LOCAL_STT_TIMEOUT=3.0
 
-# 打断灵敏度
-INTERRUPT_RMS_THRESHOLD=0.03   # 多大声算开口
-INTERRUPT_CONSECUTIVE=2        # 连续几个chunk确认
+# ASR tuning
+SILENCE_DURATION=1.5
+MIN_AUDIO_LENGTH=1.0
+MAX_AUDIO_LENGTH=8.0
+MIN_TEXT_LENGTH=2
 
-# 情绪断点
+# LLM sentence splitting
+LLM_FIRST_CHUNK_MIN=6
+LLM_CHUNK_MIN=8
+
+# Interruption sensitivity
+INTERRUPT_RMS_THRESHOLD=0.03
+INTERRUPT_CONSECUTIVE=2
+INTERRUPT_COOLDOWN=0.5
+
+# RMS smoothing
+RMS_SMOOTH_WINDOW=5
+
+# Emotion breakpoints
 EMOTION_DROP_THRESHOLD=anxious,sad,angry
 
-# 断线重连
+# Reconnection
 RECONNECT_GRACE_SECONDS=60
 
-# 通话记录同步
+# Call record sync
 SYNC_URL=https://your-vps/call-log
 SYNC_TOKEN=your_token
 ```
 
-## 文件结构
+## File Structure
 
 ```
 frontend/
-  call.html       ← 来电+通话界面（8套主题+自定义）
-  index.html      ← 首页
+  call.html         <- Incoming call + conversation UI (8 themes + WebSocket real-time data)
+  dashboard.html    <- Benchmark visualization panel
+  post-call.html    <- Post-call review page
 server/
-  main.py         ← FastAPI + WebSocket + 打断检测 + 流式管线
-  transcriber.py  ← 多供应商STT + 垃圾过滤 + 去重
-  emotion.py      ← 声学情绪分析（7种情绪）
-  tts.py          ← 情绪感知TTS + 多供应商
-  llm.py          ← 流式LLM + 按句切分
-  mcp.py          ← MCP集成（通话状态/记录/推送）
-  session.py      ← 会话管理 + 情绪时间线 + 断点检测 + 语音日记 + 断线重连
+  main.py           <- FastAPI + WebSocket + unified event layer + interruption + stream pipeline
+  transcriber.py    <- Hybrid STT + multi-provider + garbage filter + latency stats
+  emotion.py        <- 10-dim acoustic emotion analysis (7 emotions)
+  tts.py            <- Emotion-aware TTS + multi-provider
+  llm.py            <- Stream LLM + aggressive sentence splitting + first sentence latency stats
+  mcp.py            <- MCP integration (call status/records/push)
+  session.py        <- Session management + emotion timeline + breakpoint detection + voice diary + reconnection
 ```
 
-## 前端信号协议
+## WebSocket Event Protocol
 
-| 服务端 → 前端 | 含义 |
-|---|---|
-| `audio_config` | TTS采样率等配置，连接后立刻发 |
-| `speaking_start` | AI开始说话，前端继续录音不要停 |
-| `speaking_end` | AI说完了 |
-| `interrupt` | 检测到用户打断，前端立刻停止播放TTS |
-| `response_chunk` | 一句回复文字（流式） |
-| `tts_start` / `tts_chunk_end` | TTS音频分句边界 |
-| `audio_end` | 整个回复结束 |
+All events unified format: `{type, call_id, data}`
 
-| 前端 → 服务端 | 含义 |
-|---|---|
-| `user_interrupt` | 前端主动触发打断 |
-| `end_call` | 挂断 |
-| `ping` | 心跳 |
+### Server -> Frontend
+
+| Event | Description |
+|------|------|
+| `audio_config` | TTS sample rate config, sent immediately after connection |
+| `audio_level` | Real-time mic RMS volume (smoothed), drives waveform visualization |
+| `transcript` | User speech transcription (partial or final) |
+| `emotion_update` | Detected user emotion (7 types + confidence + 10-dim features) |
+| `speaking_start` | AI starts speaking, frontend continues recording |
+| `speaking_end` | AI finished speaking |
+| `response_chunk` | One sentence of AI reply text (streaming) |
+| `tts_start` | One TTS audio segment starts |
+| `tts_end` | One TTS audio segment ends |
+| `audio_end` | Entire AI response ends |
+| `call_interrupted` | User interruption detected, contains server_ts for frontend to return |
+| `reconnected` | Reconnection successful, contains turns_preserved and last_emotion |
+| `call_ended` | Call ended, contains session_id for review page redirect |
+| `error` | Error message |
+
+### Frontend -> Server
+
+| Event | Description |
+|------|------|
+| `user_interrupt` | Frontend actively triggers interruption |
+| `interrupt_ack` | Frontend confirms TTS stopped, returns server_ts for end-to-end latency stats |
+| `end_call` | Hang up |
+| `ping` | Heartbeat |
+
+## API
+
+| Method | Path | Description |
+|------|------|------|
+| GET | `/stats` | Latency statistics JSON |
+| GET | `/api/call/summary/{id}` | Call summary JSON |
+| POST | `/api/call/summary/{id}/mood` | Mood annotation persistence |
+
+## Why Eunoia?
+
+eunoia - Greek for beautiful thinking. Also the shortest English word containing all five vowels.
+
+This is not just a voice call tool. It is an attempt to make AI truly understand how you feel - through your voice, your emotions, your silences. Every feature exists because someone needed it to feel less alone.
 
 ## License
 
